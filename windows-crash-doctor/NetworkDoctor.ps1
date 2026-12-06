@@ -146,7 +146,8 @@ function Get-Classification {
         [bool]$InternetReachable,
         [bool]$CurrentDns,
         [bool]$DirectDns,
-        [bool]$Https
+        [bool]$Https,
+        [bool]$HasStaleAnswerBlackholing = $false
     )
 
     if ($HasDuplicateAddress) {
@@ -221,6 +222,15 @@ function Get-Classification {
         }
     }
 
+    if ($HasStaleAnswerBlackholing) {
+        return [ordered]@{
+            classification = 'Filtered DNS: stale answer blackholing'
+            severity = 'High'
+            summary = 'The configured local DNS filter/proxy answered, but the address it returned could not be reached on TCP 443, while gateway reachability and public-IP reachability both passed.'
+            nextAction = 'Treat this as a local resolver/filter defect rather than a router, Wi-Fi or ISP fault. Record the resolved address and the service that owns port 53, and compare against direct public DNS. Do not remove or bypass filtering software to prove the fault.'
+        }
+    }
+
     if ($CurrentDns -and -not $Https) {
         return [ordered]@{
             classification = 'HTTPS/TLS/filtering failure'
@@ -266,6 +276,38 @@ function Get-UniqueGroupIpAddresses {
     return @($addresses | Sort-Object -Unique)
 }
 
+function Test-IsPlaceholderDnsUpstream {
+    param([string[]]$Servers)
+
+    # fec0:0:0:ffff::1-3 are Windows placeholder values that appear when an
+    # adapter has no real IPv6 resolver. They are not resolvers: any component
+    # that forwards queries to them waits for a timeout instead of resolving.
+    foreach ($server in @($Servers)) {
+        if ([string]::IsNullOrWhiteSpace($server)) { continue }
+        if ($server -match '^fec0:0:0:ffff::[1-3](%\d+)?$') {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Test-StaleAnswerBlackholing {
+    param(
+        [bool]$DnsAnswered,
+        [bool]$ResolvedAddressReachable,
+        [bool]$LoopbackFilterConfigured
+    )
+
+    # Only meaningful when a local filter owns resolution: a plain resolver that
+    # returns an unreachable address is a routing problem, not a stale cache.
+    if (-not $DnsAnswered) { return $false }
+    if (-not $LoopbackFilterConfigured) { return $false }
+    if ($ResolvedAddressReachable) { return $false }
+
+    return $true
+}
+
 function Invoke-SelfTest {
     $cases = @(
         @{
@@ -302,6 +344,16 @@ function Invoke-SelfTest {
             name = 'healthy'
             values = @($true,$false,$false,$false,$true,$true,$true,$true,$true)
             expected = 'Windows network path healthy'
+        },
+        @{
+            name = 'filtered-stale-answer'
+            values = @($true,$false,$false,$false,$true,$true,$true,$true,$false,$true)
+            expected = 'Filtered DNS: stale answer blackholing'
+        },
+        @{
+            name = 'healthy-with-stale-flag-clear'
+            values = @($true,$false,$false,$false,$true,$true,$true,$true,$true,$false)
+            expected = 'Windows network path healthy'
         }
     )
 
@@ -317,6 +369,7 @@ function Invoke-SelfTest {
             CurrentDns = $v[6]
             DirectDns = $v[7]
             Https = $v[8]
+            HasStaleAnswerBlackholing = if ($v.Count -gt 9) { [bool]$v[9] } else { $false }
         }
         $result = Get-Classification @selfArgs
 
@@ -348,6 +401,39 @@ function Invoke-SelfTest {
     $objects = @([pscustomobject]@{ ipAddress = '203.0.113.5' }, [ordered]@{ ipAddress = $null })
     if (@(Get-UniqueGroupIpAddresses -Entries $objects).Count -ne 1) {
         throw 'Network Doctor self-test failed: object or null IP handling.'
+    }
+
+    # Placeholder IPv6 upstream detection: fec0:0:0:ffff::1-3 with an optional
+    # scope suffix, and never a real resolver.
+    foreach ($placeholder in @('fec0:0:0:ffff::1','fec0:0:0:ffff::2','fec0:0:0:ffff::3','fec0:0:0:ffff::1%1','FEC0:0:0:FFFF::2')) {
+        if (-not (Test-IsPlaceholderDnsUpstream -Servers @($placeholder))) {
+            throw "Network Doctor self-test failed: placeholder upstream '$placeholder' was not detected."
+        }
+    }
+    foreach ($resolver in @('1.1.1.1','8.8.8.8','2606:4700:4700::1111','::1','127.0.0.3','fec0:0:0:ffff::4','')) {
+        if (Test-IsPlaceholderDnsUpstream -Servers @($resolver)) {
+            throw "Network Doctor self-test failed: '$resolver' was wrongly treated as a placeholder upstream."
+        }
+    }
+
+    # Stale-answer table: only a filtered resolver that answered while the
+    # returned address refused TCP 443 counts.
+    $staleCases = @(
+        @{ answered = $true;  reachable = $false; loopback = $true;  expected = $true  },
+        @{ answered = $true;  reachable = $true;  loopback = $true;  expected = $false },
+        @{ answered = $true;  reachable = $false; loopback = $false; expected = $false },
+        @{ answered = $false; reachable = $false; loopback = $true;  expected = $false }
+    )
+    foreach ($staleCase in $staleCases) {
+        $staleArgs = @{
+            DnsAnswered = $staleCase.answered
+            ResolvedAddressReachable = $staleCase.reachable
+            LoopbackFilterConfigured = $staleCase.loopback
+        }
+        $actual = Test-StaleAnswerBlackholing @staleArgs
+        if ($actual -ne $staleCase.expected) {
+            throw "Network Doctor self-test failed: stale-answer table for answered=$($staleCase.answered) reachable=$($staleCase.reachable) loopback=$($staleCase.loopback)."
+        }
     }
 
     Write-Output 'Network Doctor self-test passed.'
@@ -626,6 +712,40 @@ catch {
 }
 $tcp443Status = if ($tcp443) { 'PASS' } else { 'WARN' }
 $checks.Add((New-Check 'TCP 443' $tcp443Status "github.com:443 reachable: $tcp443"))
+
+$placeholderUpstream = Test-IsPlaceholderDnsUpstream -Servers $dnsServers6
+if ($placeholderUpstream) {
+    $checks.Add((New-Check 'Placeholder IPv6 DNS upstream' 'WARN' 'A configured IPv6 resolver is one of the fec0:0:0:ffff::1-3 placeholder addresses, which cannot answer queries. Anything that forwards to it stalls until it times out.'))
+}
+
+# Only probe the resolved address when a local DNS filter owns resolution, so a
+# normal machine does not pay for an extra TCP timeout on every run.
+$resolvedAddressReachable = $null
+if ($loopbackDns.Count -gt 0 -and $currentDns.success -and $currentDns.address) {
+    try {
+        $resolvedAddressReachable = [bool](Test-NetConnection -ComputerName $currentDns.address -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue)
+    }
+    catch {
+        $resolvedAddressReachable = $false
+    }
+
+    $resolvedStatus = if ($resolvedAddressReachable) { 'PASS' } else { 'FAIL' }
+    $checks.Add((New-Check 'Resolved-address reachability' $resolvedStatus "TCP 443 to the resolved address $($currentDns.address): $resolvedAddressReachable"))
+}
+
+$hasStaleAnswerBlackholing = $false
+if ($null -ne $resolvedAddressReachable) {
+    $staleArgs = @{
+        DnsAnswered = [bool]$currentDns.success
+        ResolvedAddressReachable = [bool]$resolvedAddressReachable
+        LoopbackFilterConfigured = ($loopbackDns.Count -gt 0)
+    }
+    $hasStaleAnswerBlackholing = Test-StaleAnswerBlackholing @staleArgs
+
+    if ($hasStaleAnswerBlackholing) {
+        $checks.Add((New-Check 'Resolver stale-answer evidence' 'WARN' 'The loopback resolver answered while the address it returned refused TCP 443, and gateway/public-IP checks passed. This matches a stale-answer filtering fault rather than an upstream outage.'))
+    }
+}
 
 $duplicateEvents = @()
 try {
@@ -997,6 +1117,7 @@ $classArgs = @{
     CurrentDns = [bool]$currentDns.success
     DirectDns = $directDns
     Https = [bool]$httpsAny.success
+    HasStaleAnswerBlackholing = $hasStaleAnswerBlackholing
 }
 $classification = Get-Classification @classArgs
 
@@ -1045,6 +1166,8 @@ $report = [ordered]@{
         directCloudflareIpv6 = $directDns1v6
         directGoogleIpv6 = $directDns8v6
         loopbackListeners = $dnsListeners
+        resolvedAddressReachable = $resolvedAddressReachable
+        placeholderIpv6Upstream = $placeholderUpstream
     }
     connectivity = [ordered]@{
         gatewayPing = $gatewayPing
