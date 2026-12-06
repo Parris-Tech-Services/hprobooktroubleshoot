@@ -29,23 +29,23 @@ public sealed class SystemMetricsService
             try
             {
                 var command = @"
-$cpu = $null
+$cpuRaw = $null
 try {
   $t = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object -First 1
-  if ($t -and $t.CurrentTemperature) { $cpu = [math]::Round(($t.CurrentTemperature / 10) - 273.15, 1) }
+  if ($t -and $null -ne $t.CurrentTemperature) { $cpuRaw = [double]$t.CurrentTemperature }
 } catch {}
 $ssd = $null
 try {
   $ssd = Get-PhysicalDisk | Get-StorageReliabilityCounter -ErrorAction Stop | Where-Object { $_.Temperature -gt 0 } | Select-Object -First 1 -ExpandProperty Temperature
 } catch {}
-[pscustomobject]@{ Cpu = $cpu; Ssd = $ssd } | ConvertTo-Json -Compress
+[pscustomobject]@{ CpuRaw = $cpuRaw; Ssd = $ssd } | ConvertTo-Json -Compress
 ";
                 var result = await _powerShell.RunCommandAsync(command, cancellationToken: cancellationToken);
                 if (result.ExitCode == 0 && !string.IsNullOrWhiteSpace(result.StandardOutput))
                 {
                     using var doc = JsonDocument.Parse(result.StandardOutput.Trim());
-                    if (doc.RootElement.TryGetProperty("Cpu", out var cpuElement) && cpuElement.ValueKind == JsonValueKind.Number)
-                        _cpuTemperature = cpuElement.GetDouble();
+                    if (doc.RootElement.TryGetProperty("CpuRaw", out var cpuRaw) && cpuRaw.ValueKind == JsonValueKind.Number)
+                        _cpuTemperature = ConvertThermalZoneToCelsius(cpuRaw.GetDouble());
                     if (doc.RootElement.TryGetProperty("Ssd", out var ssdElement) && ssdElement.ValueKind == JsonValueKind.Number)
                         _ssdTemperature = ssdElement.GetDouble();
                 }
@@ -57,6 +57,28 @@ try {
 
         return new SystemMetrics(cpu, memory, _cpuTemperature, _ssdTemperature);
     }
+
+    /// <summary>
+    /// Converts MSAcpi_ThermalZoneTemperature.CurrentTemperature (documented as tenths of
+    /// Kelvin) into Celsius, returning null when the firmware value is not physically
+    /// plausible. Several machines report a placeholder zone such as 2801, which decodes to
+    /// ~6.9 C and would otherwise be shown as a real CPU temperature.
+    /// </summary>
+    internal static double? ConvertThermalZoneToCelsius(double rawDeciKelvin)
+    {
+        if (double.IsNaN(rawDeciKelvin) || rawDeciKelvin <= 0) return null;
+
+        var fromKelvin = (rawDeciKelvin / 10.0) - 273.15;
+        if (IsPlausibleCelsius(fromKelvin)) return Math.Round(fromKelvin, 1);
+
+        // Some firmware reports tenths of Celsius despite the documented unit.
+        var fromCelsius = rawDeciKelvin / 10.0;
+        if (IsPlausibleCelsius(fromCelsius)) return Math.Round(fromCelsius, 1);
+
+        return null;
+    }
+
+    private static bool IsPlausibleCelsius(double celsius) => celsius >= 15 && celsius <= 115;
 
     private double GetCpuPercent()
     {
