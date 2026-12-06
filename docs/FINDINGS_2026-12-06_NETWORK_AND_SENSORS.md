@@ -163,3 +163,34 @@ guessed at.
 | Four crash dumps | Identified — four unrelated user-mode crashes, no kernel faults |
 | Dashboard overlap | Not reproduced |
 | CE phantom DNS upstream | **Blocked** — tamper-protected client, needs vendor repair |
+
+## 7. Sustained verification (15 minutes, 62 samples)
+
+Recorded 14:06:40–14:21:39 on JPARRISDESKTOP at 10 s intervals while Covenant Eyes
+was the active resolver.
+
+| Metric | Result |
+|---|---|
+| DNS failures | 4/62 (6.5 %) |
+| DNS median / p90 / max | 244 ms / 272 ms / 1120 ms |
+| TCP 443 to the CE-mapped Google frontend, failures | **15/62 (24.2 %)** |
+| TCP 443 median when it succeeded | 13 ms |
+| HTTPS `www.youtube.com` non-200 | **17/62 (27 %)** |
+| Longest consecutive TCP failure run | 7 samples (~2.5 min) from 14:07:35 |
+
+Two distinct outage shapes appear in the trace, which matters for diagnosis:
+
+- **14:06:40–14:12:43** — DNS answers in a normal-looking 220–300 ms, but TLS
+  never completes. This is stale-IP blackholing: resolution "works", the address
+  is unreachable.
+- **14:13:27–14:15:04** — DNS itself fails (`-1`) before recovering at 14:15:17.
+  This is the phantom-upstream timeout.
+
+So the same underlying defect produces both symptoms depending on whether the
+stale answer is still in cache — which is why it looked intermittent and why
+"DNS works when I test it" was true and still misleading.
+
+Note on the recorder: its gateway/public-ICMP columns are blank because
+`Test-Connection` under PowerShell 7 returned objects without `ResponseTime`.
+Independent `.NET Ping` measurements in section 1 show 20/20 gateway and 20/20
+public replies, so the blank columns are a recorder defect, not an outage.
