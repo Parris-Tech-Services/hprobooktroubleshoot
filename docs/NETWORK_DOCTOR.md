@@ -31,6 +31,10 @@ A failed ping alone is **not** treated as proof that the internet is down.
 - public-IP reachability;
 - configured DNS versus direct Cloudflare/Google DNS;
 - loopback DNS listeners and the process/service that owns UDP 53;
+- placeholder IPv6 resolvers (`fec0:0:0:ffff::1`, `::2`, `::3`) among the
+  configured DNS servers;
+- the address the configured resolver returned, and whether TCP 443 to that
+  exact address succeeds (only probed when a loopback resolver is configured);
 - HTTPS over the default stack, IPv4 and IPv6;
 - TCP 443 reachability;
 - System Event **4199** duplicate-address history;
@@ -65,6 +69,45 @@ A laptop may work on one Wi-Fi network while repeatedly failing on another. Driv
 
 If raw IP reachability, DNS and HTTPS all succeed from Windows while Chrome/Edge/Firefox still cannot load pages, Network Doctor classifies the basic network path as healthy and shifts attention to the browser/app layer: profile/session, extension, QUIC, TLS inspection, local security integration or app-specific proxy behaviour.
 
+### A filtered resolver that answers with an unreachable address (2026-12-06)
+
+Observed on a Windows PC reporting intermittent internet failure. Raw
+connectivity was healthy throughout:
+
+| Probe | Measurement |
+|---|---|
+| Gateway ICMP | 20/20 replies, ~6 ms |
+| Public ICMP (8.8.8.8) | 20/20 replies, ~17 ms |
+| TCP 443 to 8.8.8.8 | 20/20 |
+| TCP 443 to the CE-mapped Google address | 13/13 failed, ~21 s timeout each |
+| DNS through the loopback filter | 210-500 ms with timeouts; a fresh-host lookup took 11.4 s even with the adapter pointed at the router |
+
+An accountability/filtering client owned resolution through a loopback proxy.
+It forwarded upstream to Windows' *placeholder* IPv6 values
+`fec0:0:0:ffff::1-3`, which are not resolvers, so every cache miss waited for a
+timeout. On a cache hit it could return a stale SafeSearch/Restricted-Mode
+address that this line could not reach. Fifteen minutes of 10-second sampling
+showed two distinct shapes:
+
+- DNS answering in a normal-looking 220-300 ms while TLS never completed
+  (stale-address blackholing);
+- DNS itself failing outright before recovering (placeholder-upstream stall).
+
+The same defect therefore looked intermittent, and "DNS works when I test it"
+was simultaneously true and misleading.
+
+The lesson is that a resolver answering is not evidence that its answer is
+usable. Network Doctor now compares the address the configured resolver returned
+against TCP 443 to that exact address, and reports **Filtered DNS: stale answer
+blackholing** when a loopback filter answered while the address it returned
+refused TCP 443, while gateway and public-IP checks passed.
+
+The doctor reports the fault; it does not repair it by bypassing the filter. The
+placeholder upstream lives in the filter's own stored configuration, so correct
+remediation is a vendor-side repair or a supported client reinstall - never a
+silent DNS override, which the client re-asserts on a timer anyway. The full
+incident write-up is `docs/FINDINGS_2026-12-06_NETWORK_AND_SENSORS.md` (PR #15).
+
 ## Safety boundary
 
 Diagnosis is read-only by default.
@@ -91,7 +134,8 @@ Run a diagnosis:
 .\windows-crash-doctor\NetworkDoctor.ps1
 ```
 
-Run the rule-classification self-test:
+Run the rule-classification self-test (includes the placeholder-upstream and
+stale-answer regression tables):
 
 ```powershell
 .\windows-crash-doctor\NetworkDoctor.ps1 -SelfTest
