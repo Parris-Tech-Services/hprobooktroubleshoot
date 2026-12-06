@@ -2,7 +2,14 @@
 param(
     [ValidateSet('Diagnose','Refresh')]
     [string]$Mode = 'Diagnose',
-    [string]$OutputDirectory = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Windows Crash Doctor Results'),
+    # Under a service account (or any non-interactive session) the Desktop folder is
+    # empty, and Join-Path then throws before a single check runs. Fall back to TEMP so
+    # unattended runs (-SelfTest, scheduled diagnosis) work without an explicit path.
+    [string]$OutputDirectory = $(
+        $desktop = [Environment]::GetFolderPath('Desktop')
+        if ([string]::IsNullOrWhiteSpace($desktop)) { Join-Path $env:TEMP 'Windows Crash Doctor Results' }
+        else { Join-Path $desktop 'Windows Crash Doctor Results' }
+    ),
     [switch]$SelfTest
 )
 
