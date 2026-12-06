@@ -388,7 +388,10 @@ function Invoke-SelfTest {
         [ordered]@{ macAddress = '00-11-22-33-44-55'; ipAddress = '192.0.2.12' },
         [ordered]@{ macAddress = '66-77-88-99-AA-BB'; ipAddress = '198.51.100.8' }
     )
-    $groups = @($neighborSamples | Group-Object macAddress)
+    # Group-Object cannot read a KEY from an [ordered] dictionary: it collapses every
+    # row into one group, so this self-test could never pass on PowerShell 5.1. Group by
+    # an explicit property expression instead, which works for dictionaries and objects.
+    $groups = @($neighborSamples | Group-Object { $_.macAddress })
     $twoOrMore = @($groups | Where-Object { (@(Get-UniqueGroupIpAddresses -Entries $_.Group)).Count -ge 2 })
     $threeOrMore = @($groups | Where-Object { (@(Get-UniqueGroupIpAddresses -Entries $_.Group)).Count -ge 3 })
     if ($twoOrMore.Count -ne 1 -or $threeOrMore.Count -ne 1) {
@@ -786,7 +789,7 @@ if ($duplicateEvents.Count -gt 0) {
     $multiClaimMac = @(
         $duplicateEvents |
             Where-Object { $_.macAddress } |
-            Group-Object macAddress |
+            Group-Object { $_.macAddress } |
             Where-Object {
                 (@(Get-UniqueGroupIpAddresses -Entries $_.Group)).Count -ge 2
             } |
@@ -824,7 +827,7 @@ if ($activeAdapter) {
 
 $neighborMacMultiClaim = @(
     $neighbors |
-        Group-Object macAddress |
+        Group-Object { $_.macAddress } |
         Where-Object {
             (@(Get-UniqueGroupIpAddresses -Entries $_.Group)).Count -ge 3
         } |
